@@ -1,0 +1,30 @@
+// ==UserScript==
+// @name         Send Selection to Talking Avatar
+// @namespace    glen-avatar
+// @version      1.0
+// @description  Send selected text to your local talking avatar
+// @match        *://*/*
+// @grant        none
+// ==/UserScript==
+(function(){
+  function post(text){
+    fetch('http://localhost:5005/enqueue',{
+      method:'POST',
+      headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({text})
+    }).catch(()=>alert('Avatar server not running. Open http://localhost:5005 and click Start.'));
+  }
+  const btn=document.createElement('button');
+  btn.textContent='🔊 Speak';
+  Object.assign(btn.style,{
+    position:'fixed',bottom:'12px',right:'12px',zIndex:99999,
+    padding:'8px 10px',borderRadius:'10px',border:'1px solid #aaa',background:'#fff',cursor:'pointer'
+  });
+  btn.onclick=()=>{
+    const s=(window.getSelection&&window.getSelection().toString().trim())||'';
+    if(s) post(s); else { const t=prompt('Text to speak:'); if(t) post(t); }
+  };
+  document.body.appendChild(btn);
+})();
+
+

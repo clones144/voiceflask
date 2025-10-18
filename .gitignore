@@ -1,0 +1,36 @@
+# Python / venv
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*.pyo
+*.pyd
+
+# OS/editor cruft
+.DS_Store
+Thumbs.db
+*.swp
+
+# Logs / temp
+*.log
+*.tmp
+*.wav
+*.gz
+
+# App artifacts
+storage/
+event_log.db
+
+# Big local models / voices / binaries (don’t commit)
+models/
+localai/
+piper/
+voices/
+*.onnx
+*.onnx.json
+
+# Secrets (never commit real keys)
+.env
+.env.*
+openai_key.txt
+.env.example

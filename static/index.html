@@ -1,0 +1,133 @@
+<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <title>Talking Avatar (Piper-only)</title>
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <style>
+    body{font-family:system-ui,sans-serif;max-width:720px;margin:2rem auto;padding:0 1rem}
+    .toolbar{display:flex;gap:.5rem;flex-wrap:wrap;align-items:center}
+    input[type=text],button{padding:.5rem}
+    #avatar{width:160px;height:160px;border-radius:50%;background:#f2f2f2;display:flex;align-items:center;justify-content:center;margin:1rem 0;box-shadow:0 6px 18px rgba(0,0,0,.12)}
+    .mouth{width:60px;height:8px;border-radius:8px;background:#222;transition:transform .05s ease;transform-origin:center}
+    .speaking .mouth{transform:scaleY(6)}
+    .log{font-size:.9rem;white-space:pre-wrap;background:#fafafa;padding:.75rem;border-radius:.5rem;border:1px solid #eee;height:160px;overflow:auto}
+    .ok{color:#157347}.bad{color:#b02a37}
+    a.bookmarklet{display:inline-block;padding:.35rem .6rem;border:1px solid #ddd;border-radius:.5rem;text-decoration:none}
+  </style>
+</head>
+<body>
+  <h1>Talking Avatar (Piper-only)</h1>
+
+  <div id="avatar"><div class="mouth"></div></div>
+
+  <div class="toolbar">
+    <button id="start">Start</button>
+    <button id="stop" disabled>Stop</button>
+    <input id="manual" type="text" placeholder="Type something…" style="flex:1">
+    <button id="speakBtn">Speak</button>
+  </div>
+
+  <p>Keep this tab open. Use the bookmarklet/userscript to enqueue selected text.</p>
+
+  <details>
+    <summary>Bookmarklet</summary>
+    <p>Drag this to your bookmarks bar (works on https pages, handles long text):<br>
+      <a id="bm" class="bookmarklet" href="#">🔊 Send to Avatar</a>
+    </p>
+    <p><small>If a page blocks popups, allow them for <code>localhost</code>.</small></p>
+  </details>
+
+  <h3>Status</h3>
+  <div id="status" class="log"></div>
+
+  <audio id="player"></audio>
+
+<script>
+const startBtn = document.getElementById('start');
+const stopBtn  = document.getElementById('stop');
+const speakBtn = document.getElementById('speakBtn');
+const manual   = document.getElementById('manual');
+const logEl    = document.getElementById('status');
+const avatar   = document.getElementById('avatar');
+const player   = document.getElementById('player');
+
+let polling = false;
+
+function log(t, cls){
+  const d=document.createElement('div');
+  d.textContent=t;
+  if(cls) d.className=cls;
+  logEl.appendChild(d);
+  logEl.scrollTop = logEl.scrollHeight;
+}
+function speaking(on){ avatar.classList.toggle('speaking', !!on); }
+
+async function speakWithPiper(text){
+  try{
+    const r = await fetch('/tts', {
+      method:'POST',
+      headers:{'Content-Type':'application/json'},
+      body: JSON.stringify({text})
+    });
+    if(!r.ok){
+      const err = await r.text();
+      log('Piper error: ' + err, 'bad');
+      return;
+    }
+    const blob = await r.blob(); // audio/wav
+    const url = URL.createObjectURL(blob);
+    speaking(true);
+    player.onended = ()=>{ speaking(false); URL.revokeObjectURL(url); };
+    player.src = url;
+    await player.play();
+    log('🗣️ ' + text, 'ok');
+  }catch(e){
+    log('Piper fetch failed: ' + e, 'bad');
+  }
+}
+
+async function pollLoop(){
+  polling = true;
+  startBtn.disabled = true; stopBtn.disabled = false;
+  log('Polling started.', 'ok');
+  while (polling){
+    try {
+      const r = await fetch('/dequeue', {cache:'no-store'});
+      const data = await r.json();
+      if (data && data.text){
+        await speakWithPiper(data.text);
+      }
+    } catch(e){ log('⚠️ ' + e, 'bad'); }
+    await new Promise(r=>setTimeout(r,600));
+  }
+  startBtn.disabled = false; stopBtn.disabled = true;
+  log('Polling stopped.');
+}
+
+startBtn.onclick = () => pollLoop();
+stopBtn.onclick  = () => { polling = false; };
+speakBtn.onclick = () => {
+  const t = (manual.value||'').trim();
+  if(t) speakWithPiper(t);
+};
+
+// New robust bookmarklet: sends text in the URL hash to /bm, which posts it safely.
+/* Paste this value if you prefer to add it manually:
+javascript:(()=>{try{let s=(window.getSelection&&String(window.getSelection()))||"";if(!s){s=prompt("Text to speak:")||"";}s=s.trim();if(!s)return;const MAX=40000;if(s.length>MAX){s=s.slice(0,MAX)+"…";}const u="http://127.0.0.1:5005/bm#"+encodeURIComponent(s);window.open(u,"speak","width=360,height=220");}catch(e){alert("Bookmarklet error: "+e);}})();
+*/
+document.getElementById('bm').href =
+  "javascript:(()=>{try{let s=(window.getSelection&&String(window.getSelection()))||'';if(!s){s=prompt('Text to speak:')||'';}s=s.trim();if(!s)return;const MAX=40000;if(s.length>MAX){s=s.slice(0,MAX)+'…';}const u='http://127.0.0.1:5005/bm#'+encodeURIComponent(s);window.open(u,'speak','width=360,height=220');}catch(e){alert('Bookmarklet error: '+e);}})();";
+
+// Show Piper health on load
+(async ()=>{
+  try{
+    const r = await fetch('/health');
+    const j = await r.json();
+    log(`Piper ${j.ok ? 'ready ✓' : 'not ready ✗'}\nBIN: ${j.piper_bin || '(unset)'}\nMODEL: ${j.piper_model || '(unset)'}`, j.ok ? 'ok' : 'bad');
+  }catch{ log('Health check failed', 'bad'); }
+})();
+</script>
+</body>
+</html>
+
