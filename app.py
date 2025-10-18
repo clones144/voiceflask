@@ -1,7 +1,7 @@
 # app.py — Flask + llama.cpp streaming (OpenAI-compatible) + optional near-synced Piper TTS
 
 from flask import Flask, request, jsonify, Response, render_template_string, stream_with_context
-import os, json, gzip, io, subprocess, tempfile, queue, threading, re, time
+import os, json, gzip, io, subprocess, tempfile, queue, threading, re
 import requests
 import numpy as np
 import wave
@@ -36,7 +36,7 @@ def piper_available() -> bool:
 def piper_say(text: str):
     """
     Synthesize text to WAV via Piper and play it synchronously.
-    Runs in a background thread via a queue to keep streaming snappy.
+    This is called on background thread items to keep streaming snappy.
     """
     try:
         # Write to temp wav
@@ -48,7 +48,7 @@ def piper_say(text: str):
 
         # Play WAV frames
         with wave.open(wav_path, "rb") as wf:
-            data = wf.readframes(wf.getnframes())
+            data = wf.readframes(wf.getframerate() * wf.getnframes() // wf.getframerate())  # all frames
             arr = np.frombuffer(data, dtype=np.int16)
             sd.play(arr, wf.getframerate())
             sd.wait()
@@ -69,7 +69,6 @@ def speech_worker():
 
 _speech_thread = threading.Thread(target=speech_worker, daemon=True)
 _speech_thread.start()
-
 # -----------------------------------------------------------------------------
 
 def _yield_sse(data: dict) -> str:
@@ -78,7 +77,7 @@ def _yield_sse(data: dict) -> str:
 def _is_chat_url(url: str) -> bool:
     return "/v1/chat/completions" in url
 
-def llama_stream(text: str):
+def llama_stream(user_text: str, enable_speech: bool):
     """
     Stream tokens from llama.cpp using the OpenAI-compatible streaming format.
     Yields SSE events: {"delta": "..."} and finally {"done": true, "text": "..."}.
@@ -88,15 +87,15 @@ def llama_stream(text: str):
     if _is_chat_url(LLAMA_URL):
         payload = {
             "model": "local",
-            "messages": [{"role": "user", "content": text}],
+            "messages": [{"role": "user", "content": user_text}],
             "max_tokens": LLAMA_MAX_TOKENS,
             "temperature": LLAMA_TEMPERATURE,
             "stream": True
         }
         endpoint = LLAMA_URL
     else:
-        # Legacy fallback: not OpenAI-compatible, but some builds support SSE-like lines.
-        payload = {"prompt": text, "n_predict": LLAMA_MAX_TOKENS, "temperature": LLAMA_TEMPERATURE, "stream": True}
+        # Legacy fallback
+        payload = {"prompt": user_text, "n_predict": LLAMA_MAX_TOKENS, "temperature": LLAMA_TEMPERATURE, "stream": True}
         endpoint = LLAMA_URL
 
     # Call llama with streaming
@@ -109,14 +108,10 @@ def llama_stream(text: str):
     ) as r:
         r.raise_for_status()
 
-        buffer = []
         full_text = []
-        # For near-sync speech: collect sentence-length chunks
         sentence_acc = ""
 
-        # Some servers gzip even when streaming (rare). Handle per-chunk if needed.
         def _iter_lines(resp):
-            # requests with stream=True already yields decompressed lines if not gzip-chunked.
             for raw in resp.iter_lines(decode_unicode=False, delimiter=b"\n"):
                 if not raw:
                     continue
@@ -124,45 +119,43 @@ def llama_stream(text: str):
 
         for raw_line in _iter_lines(r):
             line = raw_line.decode("utf-8", errors="ignore")
-            if line.startswith("data: "):
-                data_str = line[6:].strip()
-                if data_str == "[DONE]":
-                    break
-                try:
-                    obj = json.loads(data_str)
-                except Exception:
-                    continue
+            if not line.startswith("data: "):
+                continue
+            data_str = line[6:].strip()
+            if data_str == "[DONE]":
+                break
 
-                # OpenAI-compatible streaming delta
-                delta = ""
+            delta = ""
+            try:
+                obj = json.loads(data_str)
                 if "choices" in obj and obj["choices"]:
                     ch = obj["choices"][0]
                     if "delta" in ch and "content" in ch["delta"]:
                         delta = ch["delta"]["content"] or ""
-                    # Some servers send the full message at once:
                     elif "message" in ch and "content" in ch["message"]:
                         delta = ch["message"]["content"] or ""
+            except Exception:
+                continue
 
-                if delta:
-                    buffer.append(delta)
-                    full_text.append(delta)
-                    sentence_acc += delta
+            if not delta:
+                continue
 
-                    # Push token(s) to the browser
-                    yield _yield_sse({"delta": delta})
+            # stream to browser
+            full_text.append(delta)
+            sentence_acc += delta
+            yield _yield_sse({"delta": delta})
 
-                    # If we reached a sentence boundary, enqueue for TTS
-                    for m in SENTENCE_RE.finditer(sentence_acc):
-                        sentence = m.group(0).strip()
-                        if sentence:
-                            speech_q.put(sentence)
-                    # Keep the tail if last match doesn't end the string
-                    last = SENTENCE_RE.sub("", sentence_acc)
-                    sentence_acc = last
+            # enqueue sentence chunks for speech (if enabled)
+            if enable_speech:
+                for m in SENTENCE_RE.finditer(sentence_acc):
+                    sentence = m.group(0).strip()
+                    if sentence:
+                        speech_q.put(sentence)
+                sentence_acc = SENTENCE_RE.sub("", sentence_acc)
 
-        # Any residual sentence after stream ends
+        # any leftover sentence
         residue = sentence_acc.strip()
-        if residue:
+        if enable_speech and residue:
             speech_q.put(residue)
 
         final_text = "".join(full_text).strip()
@@ -170,40 +163,43 @@ def llama_stream(text: str):
 
 @app.route("/")
 def index():
-    """Simple streaming UI (one button)."""
+    """Simple streaming UI with Speak toggle."""
     html = """
     <!DOCTYPE html>
     <html>
     <head>
       <meta charset="utf-8"/>
-      <title>VoiceFlask Stream</title>
+      <title>VoiceFlask — Streaming</title>
       <style>
         body { font-family: system-ui, sans-serif; margin: 2rem; }
         textarea { width: 100%; height: 120px; font-size: 1.05rem; }
-        button { font-size: 1.05rem; padding: .5rem 1rem; margin-top: .75rem; }
-        #reply { margin-top: 1.25rem; white-space: pre-wrap; }
-        #status { opacity:.7; margin-top:.5rem; font-size:.95rem; }
+        button { font-size: 1.05rem; padding: .5rem 1rem; margin-top: .5rem; }
+        #reply { margin-top: 1rem; white-space: pre-wrap; }
+        #status { opacity:.75; margin-top:.5rem; font-size:.95rem; }
+        label { margin-left: .5rem; }
       </style>
     </head>
     <body>
       <h2>VoiceFlask — Streaming</h2>
       <textarea id="text" placeholder="Type something for Llama…"></textarea><br/>
-      <button id="go">Stream & Speak</button>
+      <label><input type="checkbox" id="speak" checked> Speak</label>
+      <div>
+        <button id="go">Stream</button>
+        <button id="go_nospeak">Just Stream (no speech)</button>
+      </div>
       <div id="status"></div>
       <div id="reply"></div>
 
       <script>
-        const btn = document.getElementById('go');
         const statusEl = document.getElementById('status');
         const replyEl = document.getElementById('reply');
 
-        btn.addEventListener('click', () => {
+        function startStream(speechOn) {
           const text = document.getElementById('text').value.trim();
           if (!text) { alert("Type something first."); return; }
           replyEl.textContent = "";
           statusEl.textContent = "Connecting…";
-          const es = new EventSource('/stream_text?text=' + encodeURIComponent(text));
-
+          const es = new EventSource('/stream_text?text=' + encodeURIComponent(text) + '&speak=' + (speechOn ? '1':'0'));
           es.onmessage = (ev) => {
             try {
               const data = JSON.parse(ev.data);
@@ -214,16 +210,16 @@ def index():
                 statusEl.textContent = "Done.";
                 es.close();
               }
-            } catch (_) {
-              // ignore parse errors
-            }
+            } catch (e) { /* ignore */ }
           };
+          es.onerror = () => { statusEl.textContent = "Stream error."; es.close(); };
+        }
 
-          es.onerror = () => {
-            statusEl.textContent = "Stream error.";
-            es.close();
-          };
+        document.getElementById('go').addEventListener('click', () => {
+          const speakOn = document.getElementById('speak').checked;
+          startStream(speakOn);
         });
+        document.getElementById('go_nospeak').addEventListener('click', () => startStream(false));
       </script>
     </body>
     </html>
@@ -234,17 +230,19 @@ def index():
 def stream_text():
     """
     SSE endpoint: streams tokens as they arrive and enqueues sentences for TTS.
-    Query param: ?text=...   (no body; EventSource uses GET)
+    Query params: ?text=...&speak=0/1
     """
     text = (request.args.get("text") or "").strip()
     if not text:
         return jsonify(error="No text provided"), 400
 
+    speak_flag = (request.args.get("speak") == "1")
+
     @stream_with_context
     def _gen():
         # Headers for SSE friendliness
         yield "retry: 2000\n\n"
-        for chunk in llama_stream(text):
+        for chunk in llama_stream(text, enable_speech=speak_flag):
             yield chunk
 
     headers = {
@@ -306,6 +304,6 @@ def submit_text():
 
 
 if __name__ == "__main__":
-    # Use 0.0.0.0 if you want LAN access; keeping localhost for safety.
+    # Use 0.0.0.0 for LAN access; localhost for safety.
     app.run(host="127.0.0.1", port=5005, debug=True, threaded=True)
 
