@@ -1,0 +1,10 @@
+sudo apt-get update
+sudo apt-get install -y ffmpeg
+source .venv/bin/activate
+pip install vosk
+# small English model (≈50–60MB):
+mkdir -p ~/vosk && cd ~/vosk
+wget https://alphacephei.com/vosk/models/vosk-model-small-en-us-0.15.zip
+unzip -q vosk-model-small-en-us-0.15.zip
+# This creates: ~/vosk/vosk-model-small-en-us-0.15
+
